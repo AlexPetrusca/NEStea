@@ -189,7 +189,10 @@ impl Memory {
                         self.apu.read_status_register()
                     },
                     _ => {
-                        panic!("Attempt to read from unmapped APU/IO address memory: 0x{:0>4X}", address);
+                        // $4014 (sprite DMA) is write-only and $4018-$401F are unused, so nothing drives
+                        // the data bus and the CPU reads back the last byte on it ("open bus"). For the
+                        // usual absolute-addressed read that's the address's high byte, $40.
+                        (address >> 8) as u8
                     }
                 }
             },
@@ -290,7 +293,7 @@ impl Memory {
                         self.apu.write_frame_counter_register(data);
                     },
                     _ => {
-                        panic!("Attempt to write to unmapped APU/IO address memory: 0x{:0>4X}", address);
+                        // $4018-$401F are unused on a retail console: writes go nowhere
                     }
                 }
             }
@@ -442,6 +445,24 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unmapped_apu_io_reads_return_open_bus() {
+        let mut memory = Memory::new();
+        assert_eq!(memory.read_byte(Memory::PPU_OAM_DMA_REGISTER), 0x40);
+        for address in 0x4018..=0x401F {
+            assert_eq!(memory.read_byte(address), 0x40);
+        }
+    }
+
+    #[test]
+    fn test_unmapped_apu_io_writes_are_ignored() {
+        let mut memory = Memory::new();
+        for address in 0x4018..=0x401F {
+            memory.write_byte(address, 0xFF);
+            assert_eq!(memory.read_byte(address), 0x40);
+        }
+    }
 
     const BYTE_A: u8 = 0x0a;
     const BYTE_B: u8 = 0x0b;
