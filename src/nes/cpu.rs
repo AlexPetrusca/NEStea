@@ -562,7 +562,23 @@ impl CPU {
             }
         };
         self.tick(cycles);
+        self.run_dma_stall();
         return Ok(true);
+    }
+
+    /// OAM DMA halts the CPU for 513 cycles (514 when it starts on an odd cycle) while the PPU and APU
+    /// keep running. Ticked in small steps so DMC sample fetches still happen on time.
+    fn run_dma_stall(&mut self) {
+        let stall = std::mem::take(&mut self.memory.dma_stall_cycles);
+        if stall == 0 {
+            return;
+        }
+        let mut remaining = stall + (self.cycles % 2) as u16;
+        while remaining > 0 {
+            let chunk = remaining.min(8);
+            self.tick(chunk as u8);
+            remaining -= chunk;
+        }
     }
 
     pub fn tick(&mut self, cycles: u8) {

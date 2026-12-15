@@ -43,6 +43,11 @@ pub struct PPU {
     pub cycles: usize,
     pub scanline: isize,
     pub nmi_flag: bool,
+
+    /// The dot on the current scanline where sprite 0 will hit the background, if it does.
+    /// Scanlines are rendered whole when they end, so the hit is predicted when the scanline starts
+    /// and the flag is raised once the game reads $2002 at or after that dot (or the scanline ends).
+    sprite_zero_hit_dot: Option<usize>,
 }
 
 impl PPU {
@@ -53,6 +58,12 @@ impl PPU {
     const VBLANK_SCANLINE_START: isize = 241;
     const VBLANK_SCANLINE_END: isize = 260;
     const SCANLINE_CYCLES: usize = 341;
+    /// Sprite 0 hit timing: a hit at pixel x becomes visible to a $2002 read made at dot
+    /// x + SPRITE_ZERO_HIT_DOT_OFFSET, where a read's dot is `cycles` (the start of the reading
+    /// instruction) + STATUS_READ_DOT_DELAY. Only their difference matters. blargg's sprite_hit_tests
+    /// 09-11 pass for differences of -5..=5 dots; these sit in the middle of that window.
+    const SPRITE_ZERO_HIT_DOT_OFFSET: usize = 3;
+    const STATUS_READ_DOT_DELAY: usize = 3;
 
     pub fn new() -> Self {
         Self {
@@ -74,6 +85,7 @@ impl PPU {
             scanline: -1,
             cycles: 0,
             nmi_flag: false,
+            sprite_zero_hit_dot: None,
         }
     }
 
@@ -82,13 +94,13 @@ impl PPU {
     }
 
     pub fn step(&mut self) -> Result<bool, bool> {
-        if self.cycles >= PPU::SCANLINE_CYCLES {
+        // usually at most one scanline per CPU instruction, but an OAM DMA stall spans several
+        while self.cycles >= PPU::SCANLINE_CYCLES {
             self.cycles = self.cycles - PPU::SCANLINE_CYCLES;
+            self.latch_sprite_zero_hit(usize::MAX); // the scanline is over: any hit on it has happened
 
+            // The scanline that just ended: render it.
             if self.scanline == PPU::PRE_RENDER_SCANLINE {
-                self.clear_nmi();
-                self.status.clear(VerticalBlank);
-                self.status.clear(SpriteZeroHit);
                 self.frame.clear();
             }
 
@@ -99,11 +111,6 @@ impl PPU {
 
             if self.scanline == PPU::VBLANK_SCANLINE_START {
                 self.update_mapper4();
-                self.status.set(VerticalBlank);
-                if self.ctrl.is_set(GenerateNmi) {
-                    // NMI is triggered when PPU enters VBLANK state
-                    self.set_nmi();
-                }
             }
 
             if self.scanline == PPU::VBLANK_SCANLINE_END {
@@ -111,6 +118,23 @@ impl PPU {
             } else {
                 self.scanline += 1;
             }
+
+            // The scanline that's starting: its flags change at its first dots.
+            if self.scanline == PPU::VBLANK_SCANLINE_START {
+                self.status.set(VerticalBlank);
+                if self.ctrl.is_set(GenerateNmi) {
+                    // NMI is triggered when PPU enters VBLANK state
+                    self.set_nmi();
+                }
+            }
+
+            if self.scanline == PPU::PRE_RENDER_SCANLINE {
+                self.clear_nmi();
+                self.status.clear(VerticalBlank);
+                self.status.clear(SpriteZeroHit);
+            }
+
+            self.sprite_zero_hit_dot = self.predict_sprite_zero_hit();
         }
 
         Ok(true)
@@ -141,16 +165,10 @@ impl PPU {
 
         let background_bank = self.ctrl.get_background_chrtable_address();
         let screen_y = self.scanline as usize;
-        let pixel_y = 8 * self.scroll_ctx.get_coarse_scroll_y() + self.scroll_ctx.get_fine_scroll_y();
         for screen_x in 0..Frame::WIDTH {
             let pixel_x = screen_x + self.scroll_ctx.get_fine_scroll_x() as usize;
             if screen_x == 0 || pixel_x % 8 == 0 {
-                let tile_address = self.scroll_ctx.get_tile_address();
-                let tile_value = self.memory.read_byte(tile_address) as u16;
-                let chr_address = background_bank + 16 * tile_value;
-                let chr_y = (pixel_y % 8) as u16;
-                tile_lower_chr = self.memory.read_byte(chr_address + chr_y);
-                tile_upper_chr = self.memory.read_byte(chr_address + chr_y + 8);
+                (tile_lower_chr, tile_upper_chr) = self.background_tile_pattern(&self.scroll_ctx, background_bank);
                 pallete = self.bg_palette();
             }
 
@@ -185,7 +203,6 @@ impl PPU {
         if !self.mask.is_set(ShowSprites) {
             return; // sprites are off on this scanline
         }
-        let sprites_bank = self.ctrl.get_sprite_chrtable_address();
         let sprite_size = if self.ctrl.is_set(SpriteSize) { 16 } else { 8 };
 
         let screen_y = if self.scanline == 0 { 0 } else { self.scanline - 1 } as usize;
@@ -196,26 +213,11 @@ impl PPU {
             if screen_y < sprite_y || screen_y >= sprite_y + sprite_size { continue }
 
             let priority = if self.oam.memory[sprite_idx + 2] >> 5 & 1 == 0 { Frame::FG_PRIORITY } else { Frame::BG_PRIORITY } ;
-            let mut tile_value = self.oam.memory[sprite_idx + 1] as u16;
-
-            let flip_vertical = self.oam.memory[sprite_idx + 2] >> 7 & 1 == 1;
             let flip_horizontal = self.oam.memory[sprite_idx + 2] >> 6 & 1 == 1;
             let palette_idx = self.oam.memory[sprite_idx + 2] & 0b0000_0011;
             let sprite_palette = self.sprite_palette(palette_idx);
 
-            let y = screen_y - sprite_y;
-            let mut chr_y = if flip_vertical { sprite_size - 1 - y } else { y } as u16;
-            let mut tile_addr = sprites_bank + 16 * tile_value;
-            if sprite_size == 16 {
-                let sprites_bank = if tile_value & 1 == 1 { 0x1000 } else { 0x0000 };
-                tile_value = if tile_value % 2 == 1 { tile_value - 1 } else { tile_value };
-                tile_value = if chr_y >= 8 { tile_value + 1 } else { tile_value };
-                tile_addr = sprites_bank + 16 * tile_value;
-                chr_y = chr_y % 8;
-            }
-
-            let lower_chr = self.memory.read_byte(tile_addr + chr_y);
-            let upper_chr = self.memory.read_byte(tile_addr + chr_y + 8);
+            let (lower_chr, upper_chr) = self.sprite_pattern_row(sprite_idx, screen_y - sprite_y, sprite_size);
             for x in 0..8 {
                 let screen_x = sprite_x + x;
                 let chr_x = if flip_horizontal { x } else { 7 - x };
@@ -226,13 +228,95 @@ impl PPU {
                 if value != 0 && show_leftmost {
                     let rgb = NES::SYSTEM_PALLETE[sprite_palette[value as usize] as usize];
                     self.frame.set_sprite_pixel(screen_x, screen_y + 1, rgb, priority);
-                    if sprite_idx == 0 {
-                        // todo: more sprite zero debugging required
-                        //  - https://www.nesdev.org/wiki/PPU_registers - Status Register
-                        self.status.set(SpriteZeroHit);
-                    }
                 }
             }
+        }
+    }
+
+    /// The pattern bits (low plane, high plane) of the background tile under `scroll_ctx`, for its
+    /// current fine Y row.
+    #[inline]
+    fn background_tile_pattern(&self, scroll_ctx: &ScrollContext, background_bank: u16) -> (u8, u8) {
+        let tile_value = self.memory.read_byte(scroll_ctx.get_tile_address()) as u16;
+        let chr_address = background_bank + 16 * tile_value;
+        let chr_y = scroll_ctx.get_fine_scroll_y() as u16;
+        (self.memory.read_byte(chr_address + chr_y), self.memory.read_byte(chr_address + chr_y + 8))
+    }
+
+    /// The pattern bits (low plane, high plane) of row `y` (0 = top) of the sprite at OAM offset
+    /// `sprite_idx`, with vertical flip and 8x16 tiles applied. Horizontal flip is left to the caller.
+    #[inline]
+    fn sprite_pattern_row(&self, sprite_idx: usize, y: usize, sprite_size: usize) -> (u8, u8) {
+        let mut tile_value = self.oam.memory[sprite_idx + 1] as u16;
+        let flip_vertical = self.oam.memory[sprite_idx + 2] >> 7 & 1 == 1;
+        let mut chr_y = if flip_vertical { sprite_size - 1 - y } else { y } as u16;
+        let mut tile_addr = self.ctrl.get_sprite_chrtable_address() + 16 * tile_value;
+        if sprite_size == 16 {
+            let sprites_bank = if tile_value & 1 == 1 { 0x1000 } else { 0x0000 };
+            tile_value = if tile_value % 2 == 1 { tile_value - 1 } else { tile_value };
+            tile_value = if chr_y >= 8 { tile_value + 1 } else { tile_value };
+            tile_addr = sprites_bank + 16 * tile_value;
+            chr_y = chr_y % 8;
+        }
+        (self.memory.read_byte(tile_addr + chr_y), self.memory.read_byte(tile_addr + chr_y + 8))
+    }
+
+    /// Finds where (if anywhere) sprite 0 overlaps the background on the scanline that's starting,
+    /// using the same tiles and scroll the renderer will use. A hit needs an opaque sprite 0 pixel over
+    /// an opaque background pixel, with both layers enabled, not at x = 255, and not in the leftmost
+    /// 8 pixels while either layer is clipped there.
+    fn predict_sprite_zero_hit(&self) -> Option<usize> {
+        let rendering = self.mask.is_set(ShowBackground) && self.mask.is_set(ShowSprites);
+        if !rendering || self.status.is_set(SpriteZeroHit)
+            || self.scanline <= PPU::VISIBLE_SCANLINE_START || self.scanline > PPU::VISIBLE_SCANLINE_END {
+            return None; // no sprites on scanline 0: they appear one line below their Y
+        }
+        let sprite_size = if self.ctrl.is_set(SpriteSize) { 16 } else { 8 };
+        let row = self.scanline - 1 - self.oam.memory[0] as isize;
+        if row < 0 || row >= sprite_size as isize {
+            return None;
+        }
+        let (sprite_lower, sprite_upper) = self.sprite_pattern_row(0, row as usize, sprite_size);
+        if sprite_lower | sprite_upper == 0 {
+            return None;
+        }
+        let flip_horizontal = self.oam.memory[2] >> 6 & 1 == 1;
+        let sprite_x = self.oam.memory[3] as usize;
+        let clip_left = !self.mask.is_set(MaskFlag::ShowBackgroundLeftmostEight)
+            || !self.mask.is_set(MaskFlag::ShowSpritesLeftmostEight);
+
+        // walk the background like render_background_scanline will, on a copy of the scroll state
+        let mut scroll_ctx = self.scroll_ctx.clone();
+        scroll_ctx.handle_scanline_start(self.scanline);
+        let background_bank = self.ctrl.get_background_chrtable_address();
+        let (mut tile_lower, mut tile_upper) = (0, 0);
+        for screen_x in 0..(sprite_x + 8).min(255) {
+            let pixel_x = screen_x + scroll_ctx.get_fine_scroll_x() as usize;
+            if screen_x == 0 || pixel_x % 8 == 0 {
+                (tile_lower, tile_upper) = self.background_tile_pattern(&scroll_ctx, background_bank);
+            }
+            if screen_x >= sprite_x && !(clip_left && screen_x < 8) {
+                let bg_bit = 7 - (pixel_x % 8);
+                let sprite_bit = if flip_horizontal { screen_x - sprite_x } else { 7 - (screen_x - sprite_x) };
+                let background_opaque = (tile_lower | tile_upper) >> bg_bit & 1 == 1;
+                let sprite_opaque = (sprite_lower | sprite_upper) >> sprite_bit & 1 == 1;
+                if background_opaque && sprite_opaque {
+                    return Some(screen_x + PPU::SPRITE_ZERO_HIT_DOT_OFFSET);
+                }
+            }
+            if pixel_x % 8 == 7 {
+                scroll_ctx.scroll_x_increment();
+            }
+        }
+        None
+    }
+
+    /// Raises the sprite 0 hit flag if the predicted hit on this scanline has happened by `dot`.
+    #[inline]
+    fn latch_sprite_zero_hit(&mut self, dot: usize) {
+        if self.sprite_zero_hit_dot.is_some_and(|hit_dot| dot >= hit_dot) {
+            self.status.set(SpriteZeroHit);
+            self.sprite_zero_hit_dot = None;
         }
     }
 
@@ -338,6 +422,7 @@ impl PPU {
     }
 
     pub fn read_status_register(&mut self) -> u8 {
+        self.latch_sprite_zero_hit(self.cycles + PPU::STATUS_READ_DOT_DELAY);
         let status = self.status.get_value();
         self.status.clear(VerticalBlank);
         self.clear_address_latch();
@@ -397,8 +482,67 @@ impl PPU {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_() {
+    const SOLID_TILE: u8 = 1;
+
+    /// A PPU with rendering on, the whole background made of `background_tile` (tile 0 is blank,
+    /// tile 1 solid) and sprite 0 (solid) at (x, y), about to start the first scanline it covers.
+    fn ppu_with_sprite_zero(x: u8, y: u8, background_tile: u8) -> PPU {
         let mut ppu = PPU::new();
+        let mut rom = crate::nes::rom::ROM::new();
+        rom.chr_rom = vec![0; 0x2000];
+        rom.chr_rom[16..24].fill(0xFF); // tile 1, low plane: every pixel opaque
+        ppu.memory.load_rom(&rom);
+        for offset in 0..960 {
+            ppu.memory.write_byte(0x2000 + offset, background_tile);
+        }
+        ppu.oam.memory[0..4].copy_from_slice(&[y, SOLID_TILE, 0, x]);
+        ppu.mask.set_value(0b0001_1110); // background + sprites, including the leftmost 8 pixels
+        ppu.scanline = y as isize + 1; // sprites appear one line below their Y
+        ppu
+    }
+
+    #[test]
+    fn test_sprite_zero_hits_over_opaque_background_at_its_left_edge() {
+        let ppu = ppu_with_sprite_zero(40, 20, SOLID_TILE);
+        assert_eq!(ppu.predict_sprite_zero_hit(), Some(40 + PPU::SPRITE_ZERO_HIT_DOT_OFFSET));
+    }
+
+    #[test]
+    fn test_sprite_zero_misses_transparent_background() {
+        let ppu = ppu_with_sprite_zero(40, 20, 0);
+        assert_eq!(ppu.predict_sprite_zero_hit(), None);
+    }
+
+    #[test]
+    fn test_sprite_zero_needs_both_layers_enabled() {
+        for mask in [0b0000_1110, 0b0001_0110, 0] {
+            let mut ppu = ppu_with_sprite_zero(40, 20, SOLID_TILE);
+            ppu.mask.set_value(mask);
+            assert_eq!(ppu.predict_sprite_zero_hit(), None, "mask {:08b}", mask);
+        }
+    }
+
+    #[test]
+    fn test_sprite_zero_never_hits_at_x_255() {
+        let ppu = ppu_with_sprite_zero(255, 20, SOLID_TILE);
+        assert_eq!(ppu.predict_sprite_zero_hit(), None);
+    }
+
+    #[test]
+    fn test_left_clipping_moves_the_hit_to_x_8() {
+        let mut ppu = ppu_with_sprite_zero(2, 20, SOLID_TILE);
+        assert_eq!(ppu.predict_sprite_zero_hit(), Some(2 + PPU::SPRITE_ZERO_HIT_DOT_OFFSET));
+        ppu.mask.set_value(0b0001_1100); // hide the background's leftmost 8 pixels
+        assert_eq!(ppu.predict_sprite_zero_hit(), Some(8 + PPU::SPRITE_ZERO_HIT_DOT_OFFSET));
+    }
+
+    #[test]
+    fn test_hit_flag_is_raised_by_a_read_at_or_after_the_hit_dot() {
+        let mut ppu = ppu_with_sprite_zero(100, 20, SOLID_TILE);
+        ppu.sprite_zero_hit_dot = ppu.predict_sprite_zero_hit();
+        ppu.cycles = 0;
+        assert_eq!(ppu.read_status_register() & 0x40, 0, "too early");
+        ppu.cycles = 100 + PPU::SPRITE_ZERO_HIT_DOT_OFFSET - PPU::STATUS_READ_DOT_DELAY;
+        assert_eq!(ppu.read_status_register() & 0x40, 0x40);
     }
 }

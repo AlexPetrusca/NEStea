@@ -21,6 +21,8 @@ pub struct Memory {
     pub apu: APU,
     pub rom: ROM, // todo: should this be Option<ROM>?
     pub save_ram: Option<File>,
+    /// CPU cycles the CPU must stall for after the current instruction (OAM DMA)
+    pub dma_stall_cycles: u16,
     pub joycon1: Joycon,
     pub joycon2: Joycon,
 }
@@ -75,6 +77,7 @@ impl Memory {
             apu: APU::new(),
             rom: ROM::new(),
             save_ram: None,
+            dma_stall_cycles: 0,
             joycon1: Joycon::new(),
             joycon2: Joycon::new(),
         }
@@ -258,7 +261,8 @@ impl Memory {
                             let value = self.read_byte(read_addr.wrapping_add(i));
                             self.ppu.oam.write_byte(write_addr.wrapping_add(i as u8), value);
                         }
-                        // todo: this op takes between 513 - 514 CPU cycles to execute
+                        // the CPU is halted while the 256 bytes are copied (+1 on odd cycles, added by the CPU)
+                        self.dma_stall_cycles = 513;
                     },
                     Memory::JOYCON_ONE_REGISTER => {
                         self.joycon1.write(data);

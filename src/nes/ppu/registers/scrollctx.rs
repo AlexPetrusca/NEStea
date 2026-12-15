@@ -8,6 +8,7 @@
 // ||| ++-------------- nametable select
 // +++----------------- fine Y scroll
 
+#[derive(Clone)]
 pub struct ScrollContext {
     pub v: u16, // Current VRAM address (15 bits)
     pub t: u16, // Temporary VRAM address (15 bits)
