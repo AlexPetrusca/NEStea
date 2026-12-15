@@ -12,6 +12,7 @@ pub struct PPUMemory {
 
 impl PPUMemory {
     pub const MEM_SIZE: usize = 0x4000; // 16kB
+    const PALETTE_VALUE_MASK: u8 = 0b0011_1111;
     pub const NAMETABLE_SIZE: usize = 0x03c0;
 
     pub const CHR_ROM_START: u16 = *chr_rom_range!().start();
@@ -44,8 +45,9 @@ impl PPUMemory {
                 self.memory[mirror_addr as usize]
             },
             palletes_ram_range!() => {
+                // palette RAM is 6 bits wide: colors are 0-63 (masked here too, for older save states)
                 let mirror_addr = PPUMemory::mirror_palette_addr(ppu_addr);
-                self.memory[mirror_addr as usize]
+                self.memory[mirror_addr as usize] & PPUMemory::PALETTE_VALUE_MASK
             },
             _ => {
                 panic!("Attempt to read from unmapped PPU memory: 0x{:0>4X}", ppu_addr);
@@ -66,8 +68,9 @@ impl PPUMemory {
                 self.memory[mirror_addr as usize] = data;
             },
             palletes_ram_range!() => {
+                // palette RAM is 6 bits wide: the top 2 bits of the written value are dropped
                 let mirror_addr = PPUMemory::mirror_palette_addr(ppu_addr);
-                self.memory[mirror_addr as usize] = data;
+                self.memory[mirror_addr as usize] = data & PPUMemory::PALETTE_VALUE_MASK;
             },
             _ => {
                 panic!("Attempt to write to unmapped PPU memory: 0x{:0>4X}", ppu_addr);
@@ -104,6 +107,15 @@ impl PPUMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_palette_ram_keeps_only_six_bits() {
+        let mut memory = PPUMemory::new();
+        memory.write_byte(0x3F11, 0x44); // Silver Surfer writes colors with the top bits set
+        assert_eq!(memory.read_byte(0x3F11), 0x04);
+        memory.memory[0x3F02] = 0xFF;   // e.g. loaded from an old save state
+        assert_eq!(memory.read_byte(0x3F02), 0x3F);
+    }
 
     const BYTE_A: u8 = 0x0a;
     const BYTE_B: u8 = 0x0b;
