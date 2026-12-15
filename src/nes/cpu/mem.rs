@@ -159,6 +159,7 @@ impl Memory {
                         self.ppu.read_status_register()
                     },
                     Memory::PPU_DATA_REGISTER => {
+                        self.ppu.before_mid_scanline_change(); // moves the scroll position while rendering
                         self.ppu.read_data_register()
                     },
                     Memory::PPU_OAM_DATA_REGISTER => {
@@ -224,6 +225,7 @@ impl Memory {
                 self.memory[mirror_addr as usize] = data;
             }
             ppu_registers_range!() => {
+                self.ppu.before_mid_scanline_change();
                 let mirror_addr = address & 0b0010_0000_0000_0111;
                 match mirror_addr {
                     Memory::PPU_CTRL_REGISTER => {
@@ -321,6 +323,7 @@ impl Memory {
                 }
             },
             prg_rom_range!() => {
+                self.ppu.before_mid_scanline_change(); // may switch CHR banks or mirroring
                 self.rom.write_prg_byte(address, data);
                 self.ppu.memory.rom.write_prg_byte(address, data);
             }

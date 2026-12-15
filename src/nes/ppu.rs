@@ -48,6 +48,12 @@ pub struct PPU {
     /// Scanlines are rendered whole when they end, so the hit is predicted when the scanline starts
     /// and the flag is raised once the game reads $2002 at or after that dot (or the scanline ends).
     sprite_zero_hit_dot: Option<usize>,
+    /// Whether the current scanline has been drawn yet (see `PPU::RENDER_DOT`).
+    scanline_rendered: bool,
+    /// Whether the scroll position has advanced past the current scanline yet (at `PPU::RENDER_DOT`).
+    scroll_advanced: bool,
+    /// Whether the MMC3 scanline counter has been clocked on the current scanline (see `PPU::MMC3_CLOCK_DOT`).
+    mapper_clocked: bool,
 }
 
 impl PPU {
@@ -58,6 +64,14 @@ impl PPU {
     const VBLANK_SCANLINE_START: isize = 241;
     const VBLANK_SCANLINE_END: isize = 260;
     const SCANLINE_CYCLES: usize = 341;
+    /// A scanline's pixels are output at dots 1-256; it is drawn in one go once they're done. Register
+    /// writes after that (in horizontal blank) only affect later scanlines, as on hardware.
+    const RENDER_DOT: usize = 256;
+    /// The MMC3 counter is clocked when the PPU starts fetching sprite patterns, around dot 260, on
+    /// the visible scanlines and the pre-render line (after the game's NMI has set the counter up).
+    const MMC3_CLOCK_DOT: usize = 260;
+    /// A CPU write lands on the 4th cycle of a STA abs, 3 CPU cycles (9 dots) after `cycles`.
+    const WRITE_DOT_DELAY: usize = 9;
     /// Sprite 0 hit timing: a hit at pixel x becomes visible to a $2002 read made at dot
     /// x + SPRITE_ZERO_HIT_DOT_OFFSET, where a read's dot is `cycles` (the start of the reading
     /// instruction) + STATUS_READ_DOT_DELAY. Only their difference matters. blargg's sprite_hit_tests
@@ -86,6 +100,9 @@ impl PPU {
             cycles: 0,
             nmi_flag: false,
             sprite_zero_hit_dot: None,
+            scanline_rendered: false,
+            scroll_advanced: false,
+            mapper_clocked: false,
         }
     }
 
@@ -95,22 +112,34 @@ impl PPU {
 
     pub fn step(&mut self) -> Result<bool, bool> {
         // usually at most one scanline per CPU instruction, but an OAM DMA stall spans several
-        while self.cycles >= PPU::SCANLINE_CYCLES {
+        loop {
+            let visible = self.scanline >= PPU::VISIBLE_SCANLINE_START && self.scanline <= PPU::VISIBLE_SCANLINE_END;
+            if !self.scroll_advanced && self.cycles >= PPU::RENDER_DOT {
+                if visible && !self.scanline_rendered {
+                    self.render_scanline();
+                }
+                self.scanline_rendered = true;
+                self.scroll_advanced = true;
+                if visible {
+                    self.advance_scroll();
+                }
+            }
+            if !self.mapper_clocked && self.cycles >= PPU::MMC3_CLOCK_DOT {
+                self.mapper_clocked = true;
+                if visible || self.scanline == PPU::PRE_RENDER_SCANLINE {
+                    self.update_mapper4();
+                }
+            }
+            if self.cycles < PPU::SCANLINE_CYCLES {
+                break;
+            }
+
             self.cycles = self.cycles - PPU::SCANLINE_CYCLES;
             self.latch_sprite_zero_hit(usize::MAX); // the scanline is over: any hit on it has happened
 
-            // The scanline that just ended: render it.
+            // The scanline that just ended.
             if self.scanline == PPU::PRE_RENDER_SCANLINE {
                 self.frame.clear();
-            }
-
-            if self.scanline >= PPU::VISIBLE_SCANLINE_START && self.scanline <= PPU::VISIBLE_SCANLINE_END {
-                self.update_mapper4();
-                self.render_scanline();
-            }
-
-            if self.scanline == PPU::VBLANK_SCANLINE_START {
-                self.update_mapper4();
             }
 
             if self.scanline == PPU::VBLANK_SCANLINE_END {
@@ -135,9 +164,27 @@ impl PPU {
             }
 
             self.sprite_zero_hit_dot = self.predict_sprite_zero_hit();
+            self.scanline_rendered = false;
+            self.scroll_advanced = false;
+            self.mapper_clocked = false;
         }
 
         Ok(true)
+    }
+
+    /// Called before the CPU changes something that affects how a scanline looks (PPU registers,
+    /// mapper banks). Scanlines are drawn whole, but on hardware a change partway through a line only
+    /// affects the pixels after it. So if most of the current line has already been output, draw it now
+    /// with the old settings and let the change start on the next line; otherwise it applies to the
+    /// whole line. Without this, a game writing near the end of a line (SMB3's title screen IRQ) makes
+    /// that line flip between two looks from frame to frame. The scroll position still advances at
+    /// dot 256 (`advance_scroll`), after the change, as on hardware.
+    pub fn before_mid_scanline_change(&mut self) {
+        let visible = self.scanline >= PPU::VISIBLE_SCANLINE_START && self.scanline <= PPU::VISIBLE_SCANLINE_END;
+        if visible && !self.scanline_rendered && self.cycles + PPU::WRITE_DOT_DELAY >= PPU::RENDER_DOT / 2 {
+            self.scanline_rendered = true;
+            self.render_scanline();
+        }
     }
 
     #[inline]
@@ -155,9 +202,21 @@ impl PPU {
         self.render_sprites_scanline();
     }
 
+    /// What the PPU does to the scroll position (v) over a visible scanline, applied at dot 256: the
+    /// horizontal position is reloaded from t at the start of the line (all of it on line 0) and fine Y
+    /// moves down a row at the end. (The coarse X steps in between are undone by the next reload.)
+    #[inline]
+    fn advance_scroll(&mut self) {
+        self.scroll_ctx.handle_scanline_start(self.scanline);
+        self.scroll_ctx.scroll_y_increment();
+    }
+
+    /// Draws the current scanline's background. Works on a copy of the scroll position: the real one
+    /// advances separately (`advance_scroll`), so a line drawn early doesn't move it.
     #[inline]
     pub fn render_background_scanline(&mut self) {
-        self.scroll_ctx.handle_scanline_start(self.scanline);
+        let mut scroll_ctx = self.scroll_ctx.clone();
+        scroll_ctx.handle_scanline_start(self.scanline);
 
         let mut tile_lower_chr = 0;
         let mut tile_upper_chr = 0;
@@ -166,10 +225,10 @@ impl PPU {
         let background_bank = self.ctrl.get_background_chrtable_address();
         let screen_y = self.scanline as usize;
         for screen_x in 0..Frame::WIDTH {
-            let pixel_x = screen_x + self.scroll_ctx.get_fine_scroll_x() as usize;
+            let pixel_x = screen_x + scroll_ctx.get_fine_scroll_x() as usize;
             if screen_x == 0 || pixel_x % 8 == 0 {
-                (tile_lower_chr, tile_upper_chr) = self.background_tile_pattern(&self.scroll_ctx, background_bank);
-                pallete = self.bg_palette();
+                (tile_lower_chr, tile_upper_chr) = self.background_tile_pattern(&scroll_ctx, background_bank);
+                pallete = self.bg_palette(&scroll_ctx);
             }
 
             // The mask is checked per scanline (games change it mid-frame, e.g. to hide sprites behind a
@@ -191,11 +250,9 @@ impl PPU {
             }
 
             if pixel_x % 8 == 7 {
-                self.scroll_ctx.scroll_x_increment();
+                scroll_ctx.scroll_x_increment();
             }
         }
-
-        self.scroll_ctx.scroll_y_increment();
     }
 
     #[inline]
@@ -321,11 +378,11 @@ impl PPU {
     }
 
     #[inline]
-    fn bg_palette(&mut self) -> [u8; 4] {
-        let attribute_address = self.scroll_ctx.get_attribute_address();
+    fn bg_palette(&self, scroll_ctx: &ScrollContext) -> [u8; 4] {
+        let attribute_address = scroll_ctx.get_attribute_address();
         let attr_byte = self.memory.read_byte(attribute_address);
-        let tile_x = self.scroll_ctx.get_coarse_scroll_x();
-        let tile_y = self.scroll_ctx.get_coarse_scroll_y();
+        let tile_x = scroll_ctx.get_coarse_scroll_x();
+        let tile_y = scroll_ctx.get_coarse_scroll_y();
         let pallete_val = match ((tile_x % 4) / 2, (tile_y % 4) / 2) {
             (0, 0) => attr_byte & 0b0000_0011,
             (1, 0) => (attr_byte >> 2) & 0b0000_0011,

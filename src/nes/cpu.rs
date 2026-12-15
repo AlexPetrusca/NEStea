@@ -605,7 +605,7 @@ impl CPU {
 
         self.status.set(StatusFlag::InterruptDisable);
 
-        self.tick(2);
+        self.tick(7); // an interrupt takes 7 cycles to enter, like BRK
         self.program_counter = self.memory.read_addr(Memory::NMI_INT_VECTOR);
     }
 
@@ -616,7 +616,7 @@ impl CPU {
 
             self.status.set(StatusFlag::InterruptDisable);
 
-            self.tick(2);
+            self.tick(7); // an interrupt takes 7 cycles to enter, like BRK
             self.program_counter = self.memory.read_addr(Memory::IRQ_INT_VECTOR);
         }
     }
