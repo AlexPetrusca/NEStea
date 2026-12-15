@@ -446,11 +446,7 @@ impl CPU {
                 let offset = self.fetch_param();
                 self.bvc(offset as i8)
             },
-            CPU::BRK => {
-                // todo: this implementation of BRK is not correct (lol)
-                self.increment_program_counter();
-                return Err(false);
-            },
+            CPU::BRK => self.brk(),
             // undocumented opcodes
             CPU::SBC_IM_U => self.sbc(CPU::SBC_IM),
             CPU::ARR => {
@@ -607,6 +603,18 @@ impl CPU {
             self.tick(2);
             self.program_counter = self.memory.read_addr(Memory::IRQ_INT_VECTOR);
         }
+    }
+
+    // BRK is a software interrupt: it goes through the same handler as IRQ ($FFFE), but always fires
+    // (even with interrupts disabled) and pushes the status with the B flag set so the handler can
+    // tell it apart from a hardware IRQ. It's a 2-byte instruction - the byte after the opcode is
+    // skipped - so RTI returns to PC + 2.
+    fn brk(&mut self) -> u8 {
+        self.push_addr(self.program_counter.wrapping_add(2));
+        self.push_byte(self.status.get_value());
+        self.status.set(StatusFlag::InterruptDisable);
+        self.program_counter = self.memory.read_addr(Memory::IRQ_INT_VECTOR);
+        return 7;
     }
 
     #[inline]
@@ -3437,11 +3445,41 @@ mod tests {
     /* BRK and JAM */
 
     #[test]
-    fn test_step_brk() {
+    fn test_step_brk_jumps_to_irq_handler() {
         let mut cpu = CPU::new();
-        cpu.memory.write_byte(0, CPU::BRK);
-        cpu.step().unwrap_or_default();
-        assert_eq!(cpu.program_counter, 1);
+        cpu.memory.rom.prg_rom = vec![0; 0x8000];
+        cpu.memory.rom.prg_rom[0x7FFE] = 0x34; // IRQ/BRK vector at $FFFE -> $1234
+        cpu.memory.rom.prg_rom[0x7FFF] = 0x12;
+        cpu.program_counter = 0x0200;
+        cpu.memory.write_byte(0x0200, CPU::BRK);
+        cpu.status.set_value(0b0010_0000);
+        let stack_before = cpu.stack;
+
+        assert!(cpu.step().is_ok());
+
+        assert_eq!(cpu.program_counter, 0x1234);
+        assert!(cpu.status.is_set(StatusFlag::InterruptDisable));
+        assert_eq!(cpu.stack, stack_before.wrapping_sub(3));
+        let pushed_status = cpu.memory.read_byte(0x0100 + stack_before.wrapping_sub(2) as u16);
+        assert_eq!(pushed_status & 0b0011_0000, 0b0011_0000, "B flag should be set");
+        assert_eq!(cpu.memory.read_addr(0x0100 + stack_before.wrapping_sub(1) as u16), 0x0202);
+    }
+
+    #[test]
+    fn test_brk_fires_with_interrupts_disabled_and_rti_returns_past_padding() {
+        let mut cpu = CPU::new();
+        cpu.memory.rom.prg_rom = vec![0; 0x8000];
+        cpu.memory.rom.prg_rom[0x7FFE] = 0x00; // handler at $0300: RTI
+        cpu.memory.rom.prg_rom[0x7FFF] = 0x03;
+        cpu.memory.write_byte(0x0300, CPU::RTI);
+        cpu.program_counter = 0x0200;
+        cpu.memory.write_byte(0x0200, CPU::BRK);
+        cpu.status.set(StatusFlag::InterruptDisable);
+
+        cpu.step().unwrap();
+        assert_eq!(cpu.program_counter, 0x0300);
+        cpu.step().unwrap();
+        assert_eq!(cpu.program_counter, 0x0202);
     }
 
     #[test]
