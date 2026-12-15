@@ -154,7 +154,11 @@ impl PPU {
                 pallete = self.bg_palette();
             }
 
-            if self.mask.is_set(MaskFlag::ShowBackgroundLeftmostEight) || screen_x >= 8 {
+            // The mask is checked per scanline (games change it mid-frame, e.g. to hide sprites behind a
+            // status bar). With the background off, the PPU outputs the backdrop color.
+            let show_background = self.mask.is_set(ShowBackground)
+                && (self.mask.is_set(MaskFlag::ShowBackgroundLeftmostEight) || screen_x >= 8);
+            if show_background {
                 let chr_x = 7 - (pixel_x % 8);
                 let lower = tile_lower_chr >> chr_x;
                 let upper = tile_upper_chr >> chr_x;
@@ -178,6 +182,9 @@ impl PPU {
 
     #[inline]
     pub fn render_sprites_scanline(&mut self) {
+        if !self.mask.is_set(ShowSprites) {
+            return; // sprites are off on this scanline
+        }
         let sprites_bank = self.ctrl.get_sprite_chrtable_address();
         let sprite_size = if self.ctrl.is_set(SpriteSize) { 16 } else { 8 };
 

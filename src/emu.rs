@@ -13,7 +13,6 @@ use crate::menu::{AppMenu, MenuAction, CONTROLS_HELP};
 use crate::nes::NES;
 use crate::nes::io::frame::Frame;
 use crate::nes::io::joycon::joycon_status::JoyconButton;
-use crate::nes::ppu::registers::mask::MaskFlag::{ShowBackground, ShowSprites};
 use crate::nes::rom::ROM;
 use crate::util::audio::AudioStyle;
 use crate::util::bitvec::BitVector;
@@ -258,8 +257,10 @@ impl Emulator {
             return;
         }
         let ppu = &mut self.nes.cpu.memory.ppu;
-        let show_background = !self.hide_background && ppu.mask.is_set(ShowBackground);
-        let show_sprites = !self.hide_sprites && ppu.mask.is_set(ShowSprites);
+        // The PPU already applies the game's show-background/sprites settings per scanline (games change
+        // them mid-frame); these are only the user's layer toggles.
+        let show_background = !self.hide_background;
+        let show_sprites = !self.hide_sprites;
         match (show_background, show_sprites) {
             (true, true) => texture.update(None, ppu.frame.compose(), Frame::WIDTH * 3).unwrap(),
             (true, false) => texture.update(None, &ppu.frame.background, Frame::WIDTH * 3).unwrap(),
