@@ -107,13 +107,30 @@ impl Memory {
         }
     }
 
+    /// Loads a bare program (no cartridge file) for tests and demos. Reads from $8000-$FFFF go to the
+    /// cartridge, so this builds a 32 KB mapper 0 cartridge around the program: the reset vector points
+    /// at the program, and the IRQ/BRK vector at the byte just past it, so a final BRK lands there.
     pub fn load_at_addr(&mut self, address: u16, program: &Vec<u8>) {
-        for i in 0..program.len() {
-            self.memory[address.wrapping_add(i as u16) as usize] = program[i];
+        let mut prg_rom = vec![0; 2 * ROM::PRG_ROM_PAGE_SIZE];
+        for (i, &byte) in program.iter().enumerate() {
+            let target = address.wrapping_add(i as u16);
+            if target >= Memory::PRG_ROM_START {
+                prg_rom[(target - Memory::PRG_ROM_START) as usize] = byte;
+            } else {
+                self.memory[target as usize] = byte;
+            }
         }
-        let addr_bytes = &u16::to_le_bytes(address);
-        self.memory[Memory::RESET_INT_VECTOR as usize] = addr_bytes[0];
-        self.memory[Memory::RESET_INT_VECTOR.wrapping_add(1) as usize] = addr_bytes[1];
+        let end = address.wrapping_add(program.len() as u16);
+        for (vector, value) in [(Memory::RESET_INT_VECTOR, address), (Memory::IRQ_INT_VECTOR, end)] {
+            let offset = (vector - Memory::PRG_ROM_START) as usize;
+            prg_rom[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut rom = ROM::new();
+        rom.prg_rom = prg_rom;
+        rom.chr_rom = vec![0; ROM::CHR_ROM_PAGE_SIZE];
+        rom.is_chr_ram = true;
+        self.load_rom(&rom);
     }
 
     #[inline]

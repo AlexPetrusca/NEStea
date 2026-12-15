@@ -471,6 +471,9 @@ impl Emulator {
         self.run_with_callback(|_| {});
     }
 
+    /// Runs a bare program loaded with `load`/`load_at_addr` (tests and the snake demo). These programs
+    /// end with BRK, so reaching one stops the run with the PC just past it, as if the CPU halted there.
+    /// (Games run through `run_app`, where BRK is a normal software interrupt.)
     pub fn run_with_callback<F>(&mut self, mut callback: F) where F: FnMut(&mut NES) {
         loop {
             if self.nes.cpu.memory.ppu.poll_nmi() {
@@ -478,6 +481,11 @@ impl Emulator {
                 self.nes.cpu.handle_nmi();
             }
             callback(&mut self.nes);
+            let cpu = &mut self.nes.cpu;
+            if cpu.memory.read_byte(cpu.program_counter) == crate::nes::cpu::CPU::BRK {
+                cpu.program_counter = cpu.program_counter.wrapping_add(1);
+                return;
+            }
             let Ok(_) = self.nes.step() else { return };
         }
     }
