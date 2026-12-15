@@ -13,7 +13,7 @@ Features:
 - Fast-forward & pause
 - Post-processing shaders
 - Audio support
-- Support for mappers 0, 1, 2, 3, 4, and 66
+- Support for mappers 0, 1, 2, 3, 4, 7, and 66
 - ...and a few more surprises (okay, maybe not that many)
 
 ### Some of my Favorites

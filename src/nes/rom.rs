@@ -12,6 +12,7 @@ use crate::nes::rom::mappers::mapper1::Mapper1;
 use crate::nes::rom::mappers::mapper2::Mapper2;
 use crate::nes::rom::mappers::mapper3::Mapper3;
 use crate::nes::rom::mappers::mapper4::Mapper4;
+use crate::nes::rom::mappers::mapper7::Mapper7;
 use crate::nes::rom::mappers::mapper66::Mapper66;
 
 #[derive(Serialize, Deserialize,Debug, PartialEq, Clone)]
@@ -39,12 +40,13 @@ pub struct ROM {
     pub mapper2: Mapper2,
     pub mapper3: Mapper3,
     pub mapper4: Mapper4,
+    pub mapper7: Mapper7,
     pub mapper66: Mapper66,
 }
 
 impl ROM {
     const NES_SIGNATURE: [u8; 4] = [0x4e, 0x45, 0x53, 0x1a];
-    pub const SUPPORTED_MAPPERS: [u8; 6] = [0, 1, 2, 3, 4, 66];
+    pub const SUPPORTED_MAPPERS: [u8; 7] = [0, 1, 2, 3, 4, 7, 66];
     pub const CHR_ROM_PAGE_SIZE: usize = 0x2000; // 8kB
     pub const PRG_ROM_PAGE_SIZE: usize = 0x4000; // 16kB
 
@@ -64,6 +66,7 @@ impl ROM {
             mapper2: Mapper2::new(),
             mapper3: Mapper3::new(),
             mapper4: Mapper4::new(),
+            mapper7: Mapper7::new(),
             mapper66: Mapper66::new(),
         }
     }
@@ -150,7 +153,8 @@ impl ROM {
 
         let mut rom = ROM::new();
         if mapper_id > 0xFF || !ROM::SUPPORTED_MAPPERS.contains(&(mapper_id as u8)) {
-            return Err(format!("Mapper {} is not supported yet (supported: 0, 1, 2, 3, 4, 66)", mapper_id));
+            let supported: Vec<String> = ROM::SUPPORTED_MAPPERS.iter().map(|m| m.to_string()).collect();
+            return Err(format!("Mapper {} is not supported yet (supported: {})", mapper_id, supported.join(", ")));
         }
         rom.mapper_id = mapper_id as u8;
         if raw.len() < chr_rom_start + chr_rom_size {
@@ -170,6 +174,9 @@ impl ROM {
             (false, true) => Mirroring::Vertical,
             (false, false) => Mirroring::Horizontal,
         };
+        if rom.mapper_id == 7 {
+            rom.screen_mirroring = rom.mapper7.screen_mirroring.clone(); // the mapper picks the screen, not the header
+        }
 
         println!("ROM: mapper: {}, trainer: {}, save_ram: {}, screen_mirroring: {:?}, \
             is_prg_rom_mirroring: {}, is_chr_ram: {}, prg_rom_size: 0x{:x}, chr_rom_size: 0x{:x}",
@@ -188,6 +195,7 @@ impl ROM {
             2 => self.mapper2.read_prg_byte(mirror_address, &self.prg_rom),
             3 => self.mapper3.read_prg_byte(mirror_address, &self.prg_rom),
             4 => self.mapper4.read_prg_byte(mirror_address, &self.prg_rom),
+            7 => self.mapper7.read_prg_byte(mirror_address, &self.prg_rom),
             66 => self.mapper66.read_prg_byte(mirror_address, &self.prg_rom),
             _ => panic!("Unsupported mapper: {}", self.mapper_id)
         }
@@ -207,6 +215,10 @@ impl ROM {
                 self.mapper4.write_mapper(address, data);
                 self.screen_mirroring = self.mapper4.screen_mirroring.clone();
             },
+            7 => {
+                self.mapper7.write_mapper(address, data);
+                self.screen_mirroring = self.mapper7.screen_mirroring.clone();
+            },
             66 => self.mapper66.write_mapper(address, data),
             _ => panic!("Attempt to write to Cartridge PRG ROM space: 0x{:0>4X}", address)
         }
@@ -220,6 +232,7 @@ impl ROM {
             2 => self.mapper2.read_chr_byte(address, &self.chr_rom),
             3 => self.mapper3.read_chr_byte(address, &self.chr_rom),
             4 => self.mapper4.read_chr_byte(address, &self.chr_rom),
+            7 => self.mapper7.read_chr_byte(address, &self.chr_rom),
             66 => self.mapper66.read_chr_byte(address, &self.chr_rom),
             _ => panic!("Unsupported mapper: {}", self.mapper_id),
         }

@@ -80,13 +80,15 @@ impl PPUMemory {
 
     #[inline]
     fn mirror_vram_addr(&self, addr: u16) -> u16 {
-        // todo: does this need to be changed with the introduction of SingleScreen?
         let mirrored_addr = addr & 0b0010_1111_1111_1111; // mirror down 0x3000-0x3eff to 0x2000-0x2eff
         let name_table = (mirrored_addr - PPUMemory::VRAM_START) / 0x400; // to the name table index
         match (&self.rom.screen_mirroring, name_table) {
             (Mirroring::Vertical, 2) | (Mirroring::Vertical, 3) => mirrored_addr - 0x800,
             (Mirroring::Horizontal, 1) | (Mirroring::Horizontal, 2) => mirrored_addr - 0x400,
             (Mirroring::Horizontal, 3) => mirrored_addr - 0x800,
+            // single-screen: all four nametables show the same 1 KB page
+            (Mirroring::OneScreenLower, _) => PPUMemory::VRAM_START + (mirrored_addr & 0x3FF),
+            (Mirroring::OneScreenUpper, _) => PPUMemory::VRAM_START + 0x400 + (mirrored_addr & 0x3FF),
             _ => mirrored_addr,
         }
     }
@@ -107,6 +109,17 @@ impl PPUMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_single_screen_mirroring_maps_all_nametables_to_one_page() {
+        for (mirroring, page) in [(Mirroring::OneScreenLower, 0x2000), (Mirroring::OneScreenUpper, 0x2400)] {
+            let mut memory = PPUMemory::new();
+            memory.rom.screen_mirroring = mirroring;
+            for nametable in [0x2000u16, 0x2400, 0x2800, 0x2C00] {
+                assert_eq!(memory.mirror_vram_addr(nametable + 0x123), page + 0x123);
+            }
+        }
+    }
 
     #[test]
     fn test_palette_ram_keeps_only_six_bits() {

@@ -10,6 +10,7 @@ use crate::nes::rom::mappers::mapper1::Mapper1;
 use crate::nes::rom::mappers::mapper2::Mapper2;
 use crate::nes::rom::mappers::mapper3::Mapper3;
 use crate::nes::rom::mappers::mapper4::Mapper4;
+use crate::nes::rom::mappers::mapper7::Mapper7;
 use crate::nes::rom::mappers::mapper66::Mapper66;
 use crate::{custom_ram_range, palletes_ram_range, prg_ram_range, ram_range, vram_range};
 
@@ -111,6 +112,8 @@ pub struct ROMState {
     pub mapper3: Mapper3State,
     pub mapper4: Mapper4State,
     pub mapper66: Mapper66State,
+    #[serde(default)] // missing in save states from before mapper 7 support
+    pub mapper7: Option<Mapper7State>,
 }
 
 impl ROMState {
@@ -122,6 +125,7 @@ impl ROMState {
             mapper3: Mapper3State::new(&cpu_rom.mapper3),
             mapper4: Mapper4State::new(&cpu_rom.mapper4),
             mapper66: Mapper66State::new(&cpu_rom.mapper66),
+            mapper7: Some(Mapper7State::new(&cpu_rom.mapper7)),
         }
     }
 }
@@ -226,6 +230,21 @@ impl Mapper4State {
             irq_reload: Some(mapper4.irq_reload),
             irq_enable: Some(mapper4.irq_enable),
             irq_flag: Some(mapper4.irq_flag),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Mapper7State {
+    pub prg_bank_select: u8,
+    pub screen_mirroring: Mirroring,
+}
+
+impl Mapper7State {
+    pub fn new(mapper7: &Mapper7) -> Self {
+        Mapper7State {
+            prg_bank_select: mapper7.prg_bank_select,
+            screen_mirroring: mapper7.screen_mirroring.clone(),
         }
     }
 }
@@ -386,6 +405,13 @@ impl SaveState {
                 rom.mapper4.irq_reload = rom_state.mapper4.irq_reload.unwrap_or(false);
                 rom.mapper4.irq_enable = rom_state.mapper4.irq_enable.unwrap_or(false);
                 rom.mapper4.irq_flag = rom_state.mapper4.irq_flag.unwrap_or(false);
+            },
+            7 => {
+                if let Some(state) = &rom_state.mapper7 {
+                    rom.mapper7.prg_bank_select = state.prg_bank_select;
+                    rom.mapper7.screen_mirroring = state.screen_mirroring.clone();
+                    rom.screen_mirroring = state.screen_mirroring.clone();
+                }
             },
             66 => {
                 rom.mapper66.prg_bank_select = rom_state.mapper66.prg_bank_select;
