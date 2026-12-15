@@ -261,25 +261,30 @@ impl SaveState {
         }
     }
 
+    /// Reads a save state. Returns None if there isn't one, or if it can't be read (logged).
     pub fn deserialize(path: &Path) -> Option<SaveState> {
-        if path.exists() {
-            let save_file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .unwrap();
-            let save_state = serde_cbor::from_reader(save_file).expect("unable to load savestate file");
-            return Some(save_state);
+        if !path.exists() {
+            return None;
         }
-        return None;
+        let loaded = File::open(path).map_err(|e| e.to_string())
+            .and_then(|file| serde_cbor::from_reader(file).map_err(|e| e.to_string()));
+        match loaded {
+            Ok(save_state) => Some(save_state),
+            Err(e) => {
+                eprintln!("[WARNING] couldn't load save state {}: {}", path.display(), e);
+                None
+            }
+        }
     }
 
+    /// Writes a save state. Failures are logged; the game keeps running.
     pub fn serialize(path: &Path, save_state: &SaveState) {
-        let prefix_path = path.parent().unwrap();
-        fs::create_dir_all(prefix_path).unwrap();
-
-        let save_file = File::create(path).expect("unable to create savestate file");
-        serde_cbor::to_writer(save_file, save_state).expect("unable to write to savestate file");
+        let written = path.parent().map_or(Ok(()), fs::create_dir_all).map_err(|e| e.to_string())
+            .and_then(|_| File::create(path).map_err(|e| e.to_string()))
+            .and_then(|file| serde_cbor::to_writer(file, save_state).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            eprintln!("[WARNING] couldn't write save state {}: {}", path.display(), e);
+        }
     }
 
     pub fn load_nes_state(nes: &mut NES, save_state: &SaveState) {

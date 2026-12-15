@@ -18,7 +18,7 @@ impl Mapper for Mapper0 {
         chr_rom[address as usize]
     }
 
-    fn write_mapper(&mut self, address: u16, _data: u8) {
-        panic!("Attempt to write to Cartridge PRG ROM space: 0x{:0>4X}", address);
+    fn write_mapper(&mut self, _address: u16, _data: u8) {
+        // NROM carts have no mapper chip: writes to ROM go nowhere
     }
 }

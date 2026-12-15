@@ -115,16 +115,33 @@ impl ROM {
             return Err("File is not in iNES file format".to_string());
         }
 
-        let ines_ver = (raw[7] >> 2) & 0b0011;
-        if ines_ver != 0 {
-            return Err("NES2.0 format is not supported".to_string());
-        }
+        // Header formats (https://www.nesdev.org/wiki/NES_2.0#Identification):
+        //  - NES 2.0: byte 7 bits 2-3 == 2. Extends the iNES fields; bytes 8-9 hold the mapper's and
+        //    the ROM sizes' high bits. Everything else we use means the same as in iNES.
+        //  - iNES: byte 7 bits 2-3 == 0 and bytes 12-15 zero. Byte 7 holds the mapper's high nibble.
+        //  - Anything else is an old dump whose bytes 7-15 hold junk (e.g. "DiskDude!"), so only
+        //    byte 6's mapper nibble can be trusted.
+        let is_nes2 = (raw[7] >> 2) & 0b0011 == 2;
+        let is_ines = (raw[7] >> 2) & 0b0011 == 0 && raw[12..16] == [0, 0, 0, 0];
+        let mapper_low = raw[6] as u16 >> 4;
+        let (mapper_id, prg_pages, chr_pages) = if is_nes2 {
+            let (prg_msb, chr_msb) = (raw[9] & 0x0F, raw[9] >> 4);
+            if prg_msb == 0x0F || chr_msb == 0x0F {
+                return Err("ROM sizes in NES 2.0 exponent notation are not supported".to_string());
+            }
+            let mapper = (raw[8] as u16 & 0x0F) << 8 | (raw[7] & 0xF0) as u16 | mapper_low;
+            (mapper, raw[4] as usize | (prg_msb as usize) << 8, raw[5] as usize | (chr_msb as usize) << 8)
+        } else if is_ines {
+            ((raw[7] & 0xF0) as u16 | mapper_low, raw[4] as usize, raw[5] as usize)
+        } else {
+            (mapper_low, raw[4] as usize, raw[5] as usize)
+        };
 
         let four_screen = raw[6] & 0b1000 != 0;
         let vertical_mirroring = raw[6] & 0b0001 != 0;
 
-        let prg_rom_size = raw[4] as usize * ROM::PRG_ROM_PAGE_SIZE;
-        let chr_rom_size = raw[5] as usize * ROM::CHR_ROM_PAGE_SIZE;
+        let prg_rom_size = prg_pages * ROM::PRG_ROM_PAGE_SIZE;
+        let chr_rom_size = chr_pages * ROM::CHR_ROM_PAGE_SIZE;
 
         let has_trainer = raw[6] & 0b0100 != 0;
         let has_save_ram = raw[6] & 0b0010 != 0;
@@ -132,10 +149,10 @@ impl ROM {
         let chr_rom_start = prg_rom_start + prg_rom_size;
 
         let mut rom = ROM::new();
-        rom.mapper_id = (raw[7] & 0b1111_0000) | (raw[6] >> 4);
-        if !ROM::SUPPORTED_MAPPERS.contains(&rom.mapper_id) {
-            return Err(format!("Mapper {} is not supported yet (supported: 0, 1, 2, 3, 4, 66)", rom.mapper_id));
+        if mapper_id > 0xFF || !ROM::SUPPORTED_MAPPERS.contains(&(mapper_id as u8)) {
+            return Err(format!("Mapper {} is not supported yet (supported: 0, 1, 2, 3, 4, 66)", mapper_id));
         }
+        rom.mapper_id = mapper_id as u8;
         if raw.len() < chr_rom_start + chr_rom_size {
             return Err("ROM file is truncated (smaller than its header says)".to_string());
         }
@@ -285,6 +302,43 @@ mod tests {
         let result = ROM::from_path(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(result.err().unwrap().contains("doesn't contain a .nes file"));
+    }
+
+    #[test]
+    fn test_nes2_header_loads_with_extended_mapper_and_size_bits() {
+        let mut raw = tiny_rom();
+        raw[6] = 0x40;          // mapper low nibble 4
+        raw[7] = 0b0000_1000;   // NES 2.0, mapper high nibble 0
+        raw[9] = 0x00;          // size MSBs
+        let rom = ROM::from_buffer(&raw).unwrap();
+        assert_eq!(rom.mapper_id, 4);
+        assert_eq!(rom.prg_rom.len(), ROM::PRG_ROM_PAGE_SIZE);
+
+        raw[8] = 0x01;          // mapper 260: doesn't exist in our list
+        assert!(ROM::from_buffer(&raw).err().unwrap().contains("Mapper 260"));
+    }
+
+    #[test]
+    fn test_nes2_exponent_sizes_are_rejected_not_misread() {
+        let mut raw = tiny_rom();
+        raw[7] = 0b0000_1000;
+        raw[9] = 0x0F;
+        assert!(ROM::from_buffer(&raw).err().unwrap().contains("exponent"));
+    }
+
+    #[test]
+    fn test_junk_in_old_headers_is_ignored() {
+        let mut raw = tiny_rom();
+        raw[6] = 0x20;                              // mapper 2
+        raw[7..16].copy_from_slice(b"DiskDude!");   // would read as mapper 0x42 if trusted
+        assert_eq!(ROM::from_buffer(&raw).unwrap().mapper_id, 2);
+    }
+
+    #[test]
+    fn test_mapper0_ignores_writes_to_rom() {
+        let mut rom = ROM::from_buffer(&tiny_rom()).unwrap();
+        rom.write_prg_byte(0x8000, 0x42);
+        assert_eq!(rom.read_prg_byte(0x8000), 0xEA);
     }
 
     #[test]

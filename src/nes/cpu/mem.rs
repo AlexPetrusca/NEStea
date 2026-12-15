@@ -88,22 +88,26 @@ impl Memory {
         }
     }
 
+    /// Opens (or creates) the game's battery save. If that fails the game still runs, just without
+    /// saving its battery RAM.
     fn init_save_ram(&mut self) {
-        let save_path = format!("Saves/{}", self.rom.game_title);
-        fs::create_dir_all(&save_path).unwrap();
-        let save_path = format!("{}/battery.sav", save_path);
-        if Path::new(save_path.as_str()).exists() {
-            let mut save_file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(save_path)
-                .unwrap();
-            save_file.read(&mut self.memory[prg_ram_range!()]).expect("unable to load save file");
-            self.save_ram = Some(save_file);
-        } else {
-            let mut save_file = File::create(save_path).expect("unable to create save file");
-            save_file.write(vec![0; 0x2000].as_slice()).expect("unable to init save file");
-            self.save_ram = Some(save_file);
+        self.save_ram = None;
+        let save_dir = format!("Saves/{}", self.rom.game_title);
+        let save_path = format!("{}/battery.sav", save_dir);
+        let opened = fs::create_dir_all(&save_dir).and_then(|_| {
+            if Path::new(save_path.as_str()).exists() {
+                let mut save_file = fs::OpenOptions::new().read(true).write(true).open(&save_path)?;
+                save_file.read(&mut self.memory[prg_ram_range!()])?;
+                Ok(save_file)
+            } else {
+                let mut save_file = File::create(&save_path)?;
+                save_file.write_all(&[0; 0x2000])?;
+                Ok(save_file)
+            }
+        });
+        match opened {
+            Ok(save_file) => self.save_ram = Some(save_file),
+            Err(e) => eprintln!("[WARNING] battery saves disabled: couldn't open {}: {}", save_path, e),
         }
     }
 
@@ -303,11 +307,13 @@ impl Memory {
             },
             prg_ram_range!() => {
                 self.memory[address as usize] = data;
-                if self.rom.has_save_ram {
+                if let Some(save_file) = self.save_ram.as_mut() {
                     let pos = (address - 0x6000) as u64;
-                    let save_file = self.save_ram.as_mut().unwrap();
-                    save_file.seek(SeekFrom::Start(pos)).expect("unable to seek in save file");
-                    save_file.write(&[data]).expect("unable to write to save file");
+                    let written = save_file.seek(SeekFrom::Start(pos)).and_then(|_| save_file.write_all(&[data]));
+                    if let Err(e) = written {
+                        eprintln!("[WARNING] battery saves disabled: write failed: {}", e);
+                        self.save_ram = None;
+                    }
                 }
             },
             prg_rom_range!() => {
