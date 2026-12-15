@@ -1,11 +1,14 @@
 [package]
-name = "alpines"
+name = "nestea"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+muda = "0.22.2"
 rand = "0.8.5"
+rfd = "0.18.0"
 serde_cbor = "0.11.2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dependencies.serde]
 version = "1.0"
@@ -13,3 +16,7 @@ features = ["derive"]
 
 [dependencies.sdl2]
 version = "0.35.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSEvent", "NSResponder"] }

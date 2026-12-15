@@ -573,6 +573,11 @@ impl CPU {
         self.cycles = self.cycles.wrapping_add(cycles as usize);
         self.memory.ppu.tick(cycles);
         self.memory.apu.tick(cycles);
+        // the DMC channel plays samples straight from cartridge memory; the APU can't reach memory itself
+        if let Some(address) = self.memory.apu.dmc_fetch_address() {
+            let byte = self.memory.read_byte(address);
+            self.memory.apu.dmc_fill(byte);
+        }
     }
 
     // NMI & IRQ execution flow:

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
 use rand::Rng;
@@ -9,10 +9,10 @@ use sdl2::keyboard::Keycode;
 use sdl2::pixels::Color;
 use sdl2::pixels::PixelFormatEnum;
 
-use alpines::emu::Emulator;
-use alpines::nes::NES;
-use alpines::nes::io::frame::Frame;
-use alpines::nes::rom::ROM;
+use nestea::emu::Emulator;
+use nestea::nes::NES;
+use nestea::nes::io::frame::Frame;
+use nestea::nes::rom::ROM;
 
 // snake - 6502 CPU game
 
@@ -141,7 +141,7 @@ fn run_chrdump(path: &str) {
     let sdl_context = sdl2::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();
     let window = video_subsystem
-        .window("alpiNES - CHR Dump", (SCALE * Frame::WIDTH as f32) as u32, (SCALE * Frame::HEIGHT as f32) as u32)
+        .window("NEStea - CHR Dump", (SCALE * Frame::WIDTH as f32) as u32, (SCALE * Frame::HEIGHT as f32) as u32)
         .position_centered()
         .build().unwrap();
     let mut canvas = window.into_canvas().build().unwrap();
@@ -194,10 +194,9 @@ fn run_chrdump(path: &str) {
 
 // run nes game
 
-fn run_game(path: &str) {
+fn run_game(path: Option<&str>) {
     let mut emu = Emulator::new();
-    let rom = ROM::from_path(Path::new(path)).unwrap();
-    emu.run_rom(&rom);
+    emu.run_app(path.map(PathBuf::from));
 }
 
 // todo: test audio with different games
@@ -231,19 +230,9 @@ fn run_game(path: &str) {
 //  - [GOAL] Beat Metroid
 //  - [BUG] Fix Legend of Zelda audio to make it sound glorious
 
+// usage: cargo run --release [-- path/to/game.nes]
+// with no ROM path the window opens empty; use File > Open ROM… (⌘O) in the menu bar.
 fn main() {
-    // run_snake();
-    // run_chrdump("rom/mapper66/super_mario_bros_duck_hunt.nes");
-    // run_game("rom/test/cpu/nestest.nes");
-    // run_game("rom/test/ppu/240pee.nes");
-    // run_game("rom/test/apu/sndtest.nes");
-
-    // run_game("rom/mapper0/pacman.nes");
-    // run_game("rom/mapper1/legend_of_zelda.nes");
-    // run_game("rom/mapper1/metroid.nes");
-    run_game("rom/mapper2/contra.nes");
-    // run_game("rom/mapper3/arkistas_ring.nes");
-    // run_game("rom/mapper4/super_mario_bros_3.nes");
-    // run_game("rom/mapper66/super_mario_bros_duck_hunt.nes");
-    // run_game("rom/romhack/zelda_challenge_outlands.nes");
+    let path = std::env::args().nth(1);
+    run_game(path.as_deref());
 }

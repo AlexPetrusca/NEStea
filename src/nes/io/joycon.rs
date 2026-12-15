@@ -78,6 +78,14 @@ impl Joycon {
         self.button_status.is_set(button)
     }
 
+    pub fn is_turbo_control_a(&self) -> bool {
+        self.turbo_control_a
+    }
+
+    pub fn is_turbo_control_b(&self) -> bool {
+        self.turbo_control_b
+    }
+
     pub fn toggle_turbo_control_a(&mut self) {
         self.turbo_control_a = !self.turbo_control_a;
     }

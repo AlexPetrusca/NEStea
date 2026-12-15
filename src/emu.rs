@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant};
 use sdl2::event::Event;
 use sdl2::keyboard::{Keycode, Mod};
 use sdl2::pixels::PixelFormatEnum;
-use sdl2::{EventPump};
+use sdl2::{EventPump, Sdl};
 use sdl2::libc::printf;
 use sdl2::render::{Texture, WindowCanvas};
 use sdl2::sys::KeyCode;
+use crate::menu::{AppMenu, MenuAction, CONTROLS_HELP};
 use crate::nes::NES;
 use crate::nes::io::frame::Frame;
 use crate::nes::io::joycon::joycon_status::JoyconButton;
 use crate::nes::ppu::registers::mask::MaskFlag::{ShowBackground, ShowSprites};
 use crate::nes::rom::ROM;
+use crate::util::audio::AudioStyle;
 use crate::util::bitvec::BitVector;
 use crate::util::savestate::{SaveState};
 use crate::util::sleep::PreciseSleeper;
@@ -34,9 +36,15 @@ pub struct Emulator {
     pub mute_triangle: bool,
     pub mute_noise: bool,
     pub mute_dmc: bool,
+    pub full_bass: bool, // full-range output (level-matched) instead of the console's thin, muffled analog filters
     pub fast_forward: bool,
+    pub fast_forward_locked: bool, // toggled from the menu; Space only fast-forwards while held
+    pub paused: bool,
     pub hide_background: bool,
     pub hide_sprites: bool,
+
+    pub sdl: Option<Sdl>,
+    pub rom_loaded: bool,
 }
 
 impl Emulator {
@@ -59,46 +67,196 @@ impl Emulator {
             mute_triangle: false,
             mute_noise: false,
             mute_dmc: false,
+            full_bass: true,
             fast_forward: false,
+            fast_forward_locked: false,
+            paused: false,
             hide_background: false,
             hide_sprites: false,
+
+            sdl: None,
+            rom_loaded: false,
         }
     }
 
-    pub fn run_rom(&mut self, rom: &ROM) {
-        self.load_rom(&rom);
-
+    /// Opens the window and menu bar, then runs until the app quits.
+    /// With no ROM path the window stays empty until one is opened from File > Open ROM….
+    pub fn run_app(&mut self, rom_path: Option<PathBuf>) {
         const SCALE: f32 = 3.0;
         const WINDOW_WIDTH: u32 = (SCALE * Frame::WIDTH as f32) as u32;
         const WINDOW_HEIGHT: u32 = (SCALE * Frame::HEIGHT as f32) as u32;
         let sdl_context = sdl2::init().unwrap();
         let video_subsystem = sdl_context.video().unwrap();
-        let window = video_subsystem.window("alpiNES", WINDOW_WIDTH, WINDOW_HEIGHT)
+        let window = video_subsystem.window("NEStea", WINDOW_WIDTH, WINDOW_HEIGHT)
             .position_centered().build().unwrap();
         let mut canvas = window.into_canvas().build().unwrap();
         let mut event_pump = sdl_context.event_pump().unwrap();
         let creator = canvas.texture_creator();
         let mut texture = creator.create_texture_target(PixelFormatEnum::RGB24, Frame::WIDTH as u32, Frame::HEIGHT as u32).unwrap();
+        self.sdl = Some(sdl_context);
 
-        self.nes.cpu.memory.apu.init_audio_player(&sdl_context);
+        let mut menu = AppMenu::new(); // after the window exists, so SDL has set up the macOS app
+        self.sync_menu(&menu);
+        if let Some(path) = rom_path {
+            self.open_rom(&path, &mut menu, &mut canvas);
+        }
 
         loop {
+            if !self.rom_loaded || self.paused {
+                // nothing to emulate: keep the window and menus responsive
+                self.handle_input(&mut event_pump, &mut menu, &mut canvas);
+                self.render_frame(&mut canvas, &mut texture);
+                PreciseSleeper::new().precise_sleep(1.0 / Emulator::TARGET_FPS);
+                self.frame_timestamp = Instant::now();
+                continue;
+            }
+
             if self.nes.cpu.memory.ppu.poll_nmi() {
                 self.nes.cpu.handle_nmi();
                 self.nes.cpu.memory.ppu.clear_nmi();
 
-                self.handle_input(&mut event_pump);
+                self.handle_input(&mut event_pump, &mut menu, &mut canvas);
                 self.render_frame(&mut canvas, &mut texture);
                 self.sleep_frame();
-            } else if rom.mapper_id == 4 && self.nes.cpu.memory.ppu.memory.rom.mapper4.poll_irq() {
+            } else if self.nes.cpu.memory.ppu.memory.rom.mapper_id == 4 && self.nes.cpu.memory.ppu.memory.rom.mapper4.poll_irq() {
                self.nes.cpu.handle_irq();
+            } else if self.nes.cpu.memory.apu.poll_irq() {
+                // frame counter / DMC interrupt: stays asserted until the game acknowledges it
+                self.nes.cpu.handle_irq();
             }
 
             let Ok(_) = self.nes.step() else { return };
         }
     }
 
+    /// Loads a ROM into a fresh NES. On failure, shows the error and keeps the current game running.
+    fn open_rom(&mut self, path: &Path, menu: &mut AppMenu, canvas: &mut WindowCanvas) {
+        let rom = match ROM::from_path(path) {
+            Ok(rom) => rom,
+            Err(error) => {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("Could not open ROM")
+                    .set_description(error)
+                    .show();
+                if !path.exists() {
+                    menu.remove_recent(path);
+                }
+                return;
+            }
+        };
+
+        // start from a clean machine; carry over the audio device settings and turbo choices
+        let turbo_a = self.rom_loaded && self.nes.cpu.memory.joycon1.is_turbo_control_a();
+        let turbo_b = self.rom_loaded && self.nes.cpu.memory.joycon1.is_turbo_control_b();
+        self.nes = NES::new();
+        self.nes.cpu.memory.apu.init_audio_player(self.sdl.as_ref().unwrap());
+        self.apply_mutes();
+        if turbo_a { self.apply(MenuAction::TurboA, menu, canvas); }
+        if turbo_b { self.apply(MenuAction::TurboB, menu, canvas); }
+        self.load_rom(&rom);
+
+        self.rom_loaded = true;
+        self.paused = false;
+        self.frame_timestamp = Instant::now();
+        menu.add_recent(path);
+        menu.set_rom_loaded(true);
+        self.sync_menu(menu);
+        let _ = canvas.window_mut().set_title(&format!("NEStea — {}", rom.game_title));
+    }
+
+    /// One place for everything that can be toggled from both the keyboard and the menu.
+    fn apply(&mut self, action: MenuAction, menu: &mut AppMenu, canvas: &mut WindowCanvas) {
+        match action {
+            MenuAction::Open => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Open ROM")
+                    .add_filter("NES ROM", &["nes", "zip"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    self.open_rom(&path, menu, canvas);
+                }
+            }
+            MenuAction::OpenRecent(path) => self.open_rom(&path, menu, canvas),
+            MenuAction::ClearRecent => menu.clear_recent(),
+            MenuAction::Reset => if self.rom_loaded { self.reset() },
+            MenuAction::Pause => self.paused = !self.paused,
+            MenuAction::FastForward => self.fast_forward_locked = !self.fast_forward_locked,
+            MenuAction::SaveState(slot) => if self.rom_loaded { self.save_state(slot) },
+            MenuAction::LoadState(slot) => if self.rom_loaded { self.load_state(slot) },
+            MenuAction::UndoSave => if self.rom_loaded { self.load_backup_state() },
+            MenuAction::Mute => { self.mute = !self.mute; self.apply_mutes() },
+            MenuAction::MutePulseOne => { self.mute_pulse_one = !self.mute_pulse_one; self.apply_mutes() },
+            MenuAction::MutePulseTwo => { self.mute_pulse_two = !self.mute_pulse_two; self.apply_mutes() },
+            MenuAction::MuteTriangle => { self.mute_triangle = !self.mute_triangle; self.apply_mutes() },
+            MenuAction::MuteNoise => { self.mute_noise = !self.mute_noise; self.apply_mutes() },
+            MenuAction::MuteDmc => { self.mute_dmc = !self.mute_dmc; self.apply_mutes() },
+            MenuAction::FullBass => { self.full_bass = !self.full_bass; self.apply_mutes() },
+            MenuAction::HideBackground => self.hide_background = !self.hide_background,
+            MenuAction::HideSprites => self.hide_sprites = !self.hide_sprites,
+            MenuAction::TurboA => {
+                self.nes.cpu.memory.joycon1.toggle_turbo_control_a();
+                self.nes.cpu.memory.joycon2.toggle_turbo_control_a();
+            }
+            MenuAction::TurboB => {
+                self.nes.cpu.memory.joycon1.toggle_turbo_control_b();
+                self.nes.cpu.memory.joycon2.toggle_turbo_control_b();
+            }
+            MenuAction::TurboFaster => {
+                self.nes.cpu.memory.joycon1.speed_up_turbo_control();
+                self.nes.cpu.memory.joycon2.speed_up_turbo_control();
+            }
+            MenuAction::TurboSlower => {
+                self.nes.cpu.memory.joycon1.slow_down_turbo_control();
+                self.nes.cpu.memory.joycon2.slow_down_turbo_control();
+            }
+            MenuAction::Controls => {
+                rfd::MessageDialog::new()
+                    .set_title("NEStea Controls")
+                    .set_description(CONTROLS_HELP)
+                    .show();
+            }
+        }
+        self.sync_menu(menu);
+        self.frame_timestamp = Instant::now(); // don't count time spent in dialogs as a slow frame
+    }
+
+    /// Pushes the audio settings (mutes, output style) to the APU.
+    fn apply_mutes(&mut self) {
+        let apu = &mut self.nes.cpu.memory.apu;
+        apu.set_audio_style(if self.full_bass { AudioStyle::FullBass } else { AudioStyle::Authentic });
+        apu.mute = self.mute;
+        apu.mute_pulse_one = self.mute_pulse_one;
+        apu.mute_pulse_two = self.mute_pulse_two;
+        apu.mute_triangle = self.mute_triangle;
+        apu.mute_noise = self.mute_noise;
+        apu.mute_dmc = self.mute_dmc;
+    }
+
+    /// Makes the menu's check marks match the emulator's state.
+    fn sync_menu(&self, menu: &AppMenu) {
+        menu.pause.set_checked(self.paused);
+        menu.fast_forward.set_checked(self.fast_forward_locked);
+        menu.mute.set_checked(self.mute);
+        menu.mute_pulse_one.set_checked(self.mute_pulse_one);
+        menu.mute_pulse_two.set_checked(self.mute_pulse_two);
+        menu.mute_triangle.set_checked(self.mute_triangle);
+        menu.mute_noise.set_checked(self.mute_noise);
+        menu.mute_dmc.set_checked(self.mute_dmc);
+        menu.full_bass.set_checked(self.full_bass);
+        menu.hide_background.set_checked(self.hide_background);
+        menu.hide_sprites.set_checked(self.hide_sprites);
+        menu.turbo_a.set_checked(self.rom_loaded && self.nes.cpu.memory.joycon1.is_turbo_control_a());
+        menu.turbo_b.set_checked(self.rom_loaded && self.nes.cpu.memory.joycon1.is_turbo_control_b());
+    }
+
     fn render_frame(&mut self, canvas: &mut WindowCanvas, texture: &mut Texture) {
+        if !self.rom_loaded {
+            canvas.set_draw_color(sdl2::pixels::Color::BLACK);
+            canvas.clear();
+            canvas.present();
+            return;
+        }
         let ppu = &mut self.nes.cpu.memory.ppu;
         let show_background = !self.hide_background && ppu.mask.is_set(ShowBackground);
         let show_sprites = !self.hide_sprites && ppu.mask.is_set(ShowSprites);
@@ -112,7 +270,8 @@ impl Emulator {
         canvas.present();
     }
 
-    fn handle_input(&mut self, event_pump: &mut EventPump) {
+    fn handle_input(&mut self, event_pump: &mut EventPump, menu: &mut AppMenu, canvas: &mut WindowCanvas) {
+        let mut actions = Vec::new();
         let mut keymap_one = HashMap::new();
         keymap_one.insert(Keycode::Down, JoyconButton::Down);
         keymap_one.insert(Keycode::Up, JoyconButton::Up);
@@ -140,91 +299,58 @@ impl Emulator {
                     std::process::exit(0)
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num1), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 1);
+                    actions.push(Emulator::savestate_action(keymod, 1));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num2), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 2);
+                    actions.push(Emulator::savestate_action(keymod, 2));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num3), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 3);
+                    actions.push(Emulator::savestate_action(keymod, 3));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num4), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 4);
+                    actions.push(Emulator::savestate_action(keymod, 4));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num5), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 5);
+                    actions.push(Emulator::savestate_action(keymod, 5));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num6), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 6);
+                    actions.push(Emulator::savestate_action(keymod, 6));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num7), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 7);
+                    actions.push(Emulator::savestate_action(keymod, 7));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num8), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 8);
+                    actions.push(Emulator::savestate_action(keymod, 8));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num9), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 9);
+                    actions.push(Emulator::savestate_action(keymod, 9));
                 },
                 Event::KeyDown { keycode: Some(Keycode::Num0), keymod, .. } => {
-                    self.handle_savestate_input(keymod, 0);
+                    actions.push(Emulator::savestate_action(keymod, 0));
                 },
-                Event::KeyDown { keycode: Some(Keycode::Backquote), .. } => {
-                    self.load_backup_state();
-                },
-                Event::KeyDown { keycode: Some(Keycode::F1), .. } => {
-                    self.mute = !self.mute;
-                    self.nes.cpu.memory.apu.audio_player.as_mut().unwrap().device.lock().mute = self.mute;
-                },
-                Event::KeyDown { keycode: Some(Keycode::F2), .. } => {
-                    self.mute_pulse_one = !self.mute_pulse_one;
-                    self.nes.cpu.memory.apu.audio_player.as_mut().unwrap().device.lock().mute_pulse_one = self.mute_pulse_one;
-                },
-                Event::KeyDown { keycode: Some(Keycode::F3), .. } => {
-                    self.mute_pulse_two = !self.mute_pulse_two;
-                    self.nes.cpu.memory.apu.audio_player.as_mut().unwrap().device.lock().mute_pulse_two = self.mute_pulse_two;
-                },
-                Event::KeyDown { keycode: Some(Keycode::F4), .. } => {
-                    self.mute_triangle = !self.mute_triangle;
-                    self.nes.cpu.memory.apu.audio_player.as_mut().unwrap().device.lock().mute_triangle = self.mute_triangle;
-                },
-                Event::KeyDown { keycode: Some(Keycode::F5), .. } => {
-                    self.mute_noise = !self.mute_noise;
-                    self.nes.cpu.memory.apu.audio_player.as_mut().unwrap().device.lock().mute_noise = self.mute_noise;
-                },
-                Event::KeyDown { keycode: Some(Keycode::F6), .. } => {
-                    self.mute_dmc = !self.mute_dmc;
-                    self.nes.cpu.memory.apu.audio_player.as_mut().unwrap().device.lock().mute_dmc = self.mute_dmc;
-                },
-                Event::KeyDown { keycode: Some(Keycode::F9), .. } => {
-                    self.nes.cpu.memory.joycon1.toggle_turbo_control_a();
-                    self.nes.cpu.memory.joycon2.toggle_turbo_control_a();
-                },
-                Event::KeyDown { keycode: Some(Keycode::F10), .. } => {
-                    self.nes.cpu.memory.joycon1.toggle_turbo_control_b();
-                    self.nes.cpu.memory.joycon2.toggle_turbo_control_b();
-                },
-                Event::KeyDown { keycode: Some(Keycode::Minus), .. } => {
-                    self.nes.cpu.memory.joycon1.slow_down_turbo_control();
-                    self.nes.cpu.memory.joycon2.slow_down_turbo_control();
-                },
-                Event::KeyDown { keycode: Some(Keycode::Equals), .. } => {
-                    self.nes.cpu.memory.joycon1.speed_up_turbo_control();
-                    self.nes.cpu.memory.joycon2.speed_up_turbo_control();
-                },
-                Event::KeyDown { keycode: Some(Keycode::F11), .. } => {
-                    self.hide_background = !self.hide_background;
-                },
-                Event::KeyDown { keycode: Some(Keycode::F12), .. } => {
-                    self.hide_sprites = !self.hide_sprites;
-                },
+                Event::KeyDown { keycode: Some(Keycode::Backquote), .. } => actions.push(MenuAction::UndoSave),
+                Event::KeyDown { keycode: Some(Keycode::O), keymod, .. } if Emulator::is_cmd(keymod) => actions.push(MenuAction::Open),
+                Event::KeyDown { keycode: Some(Keycode::R), keymod, .. } if Emulator::is_cmd(keymod) => actions.push(MenuAction::Reset),
+                Event::KeyDown { keycode: Some(Keycode::P), keymod, .. } if Emulator::is_cmd(keymod) => actions.push(MenuAction::Pause),
+                Event::KeyDown { keycode: Some(Keycode::F1), .. } => actions.push(MenuAction::Mute),
+                Event::KeyDown { keycode: Some(Keycode::F2), .. } => actions.push(MenuAction::MutePulseOne),
+                Event::KeyDown { keycode: Some(Keycode::F3), .. } => actions.push(MenuAction::MutePulseTwo),
+                Event::KeyDown { keycode: Some(Keycode::F4), .. } => actions.push(MenuAction::MuteTriangle),
+                Event::KeyDown { keycode: Some(Keycode::F5), .. } => actions.push(MenuAction::MuteNoise),
+                Event::KeyDown { keycode: Some(Keycode::F6), .. } => actions.push(MenuAction::MuteDmc),
+                Event::KeyDown { keycode: Some(Keycode::F9), .. } => actions.push(MenuAction::TurboA),
+                Event::KeyDown { keycode: Some(Keycode::F10), .. } => actions.push(MenuAction::TurboB),
+                Event::KeyDown { keycode: Some(Keycode::Minus), .. } => actions.push(MenuAction::TurboSlower),
+                Event::KeyDown { keycode: Some(Keycode::Equals), .. } => actions.push(MenuAction::TurboFaster),
+                Event::KeyDown { keycode: Some(Keycode::F11), .. } => actions.push(MenuAction::HideBackground),
+                Event::KeyDown { keycode: Some(Keycode::F12), .. } => actions.push(MenuAction::HideSprites),
                 Event::KeyDown { keycode: Some(Keycode::Space), .. } => {
                     self.fast_forward = true;
                 },
                 Event::KeyUp { keycode: Some(Keycode::Space), .. } => {
                     self.fast_forward = false;
                 },
-                Event::KeyDown { keycode, .. } => {
+                Event::KeyDown { keycode, keymod, .. } if !Emulator::is_cmd(keymod) => {
                     if let Some(key) = keymap_one.get(&keycode.unwrap_or(Keycode::Ampersand)) {
                         self.nes.cpu.memory.joycon1.set_button((*key).clone());
                     }
@@ -243,19 +369,30 @@ impl Emulator {
                 _ => {}
             }
         }
+
+        for action in actions {
+            self.apply(action, menu, canvas);
+        }
+        while let Some(action) = menu.poll() {
+            self.apply(action, menu, canvas);
+        }
     }
 
-    fn handle_savestate_input(&mut self, keymod: Mod, save_idx: u8) {
+    fn is_cmd(keymod: Mod) -> bool {
+        keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD)
+    }
+
+    fn savestate_action(keymod: Mod, save_idx: u8) -> MenuAction {
         if keymod == Mod::LGUIMOD {
-            self.save_state(save_idx);
+            MenuAction::SaveState(save_idx)
         } else {
-            self.load_state(save_idx);
+            MenuAction::LoadState(save_idx)
         }
     }
 
     fn sleep_frame(&mut self) {
         self.tick_fps();
-        if !self.fast_forward {
+        if !self.fast_forward && !self.fast_forward_locked {
             let mut sleep_time = 1.0 / Emulator::TARGET_FPS - self.frame_timestamp.elapsed().as_secs_f64();
             if sleep_time > 0.0 {
                 PreciseSleeper::new().precise_sleep(sleep_time);
